@@ -1,240 +1,268 @@
 """
-Core views for login, logout, dashboard, company info, and settings.
+core/views.py
+
+Covers:
+  - Dashboard (role-aware summary cards)
+  - CompanyInformation singleton edit
+  - Settings singleton edit
+  - User list / create / edit / delete (Administrator only)
+  - Login / Logout (thin wrappers around Django auth)
 """
 
-from django.shortcuts import render, redirect, get_object_or_404
-from django.contrib.auth import authenticate, login, logout
-from django.contrib.auth.decorators import login_required
 from django.contrib import messages
-from django.http import JsonResponse
-from django.db import models
-from .models import CompanyInformation, Settings, Profile
-from .forms import CompanyInformationForm, SettingsForm, UserCreateForm, ProfileForm
-from inventory.models import RawMaterial, FinishedProduct
-from production.models import ProductionOrder
-from suppliers.models import SupplierDeliveryNote
-from sales.models import ClientInvoice
-from expenses.models import Expense
-from audit_logs.models import AuditLog
+from django.contrib.auth import login, logout, authenticate
+from django.contrib.auth.decorators import login_required
 from django.contrib.auth.models import User
-from .utils import get_client_ip
+from django.core.exceptions import PermissionDenied
+from django.db.models import Count, Q, Sum
+from django.shortcuts import get_object_or_404, redirect, render
+from django.utils import timezone
+
+from audit_logs.utils import log, log_role_changed
+from core.utils import require_role, user_has_role
+from .forms import CompanyInformationForm, ProfileForm, SettingsForm, UserCreateForm
+from .models import CompanyInformation, Profile, Settings
 
 
-def user_login(request):
-    if request.method == 'POST':
-        username = request.POST.get('username')
-        password = request.POST.get('password')
+# ── Auth ──────────────────────────────────────────────────────────────────────
+
+
+def login_view(request):
+    if request.user.is_authenticated:
+        return redirect("core:dashboard")
+    error = None
+    if request.method == "POST":
+        username = request.POST.get("username", "").strip()
+        password = request.POST.get("password", "")
         user = authenticate(request, username=username, password=password)
         if user is not None:
             login(request, user)
-            AuditLog.log_event(
-                user=user, event_type='login', module='core',
-                record_reference=f'User:{user.username}',
-                action_taken='User logged in',
-                ip_address=get_client_ip(request),
-            )
-            return redirect('dashboard')
+            log(request, "login", "core", username, f"User '{username}' logged in.")
+            return redirect(request.GET.get("next", "core:dashboard"))
         else:
-            messages.error(request, 'Invalid username or password.')
-            return redirect('login')
-    return render(request, 'core/login.html')
+            log(
+                request,
+                "failed_login",
+                "core",
+                username,
+                f"Failed login attempt for username '{username}'.",
+            )
+            error = "Invalid username or password."
+    return render(request, "core/login.html", {"error": error})
 
 
-def user_logout(request):
-    if request.user.is_authenticated:
-        AuditLog.log_event(
-            user=request.user, event_type='logout', module='core',
-            record_reference=f'User:{request.user.username}',
-            action_taken='User logged out',
-            ip_address=get_client_ip(request),
-        )
+@login_required
+def logout_view(request):
+    username = request.user.username
+    log(request, "logout", "core", username, f"User '{username}' logged out.")
     logout(request)
-    return redirect('login')
+    return redirect("core:login")
+
+
+# ── Dashboard ─────────────────────────────────────────────────────────────────
 
 
 @login_required
 def dashboard(request):
-    """Management overview dashboard."""
-    if not hasattr(request.user, 'profile'):
-        messages.error(request, 'User profile not found.')
-        return redirect('login')
-
-    low_raw = RawMaterial.objects.filter(current_stock__lte=models.F('minimum_stock_level'))
-    low_finished = FinishedProduct.objects.filter(current_stock__lte=models.F('minimum_stock_level'))
-    prod_in_progress = ProductionOrder.objects.filter(status='in_progress')
-    pending_supplier_dn = SupplierDeliveryNote.objects.filter(status='draft')
-    outstanding_invoices = ClientInvoice.objects.filter(status__in=['issued', 'partially_paid'])
-
-    total_sales_this_month = 0
-    total_expenses_this_month = 0
-
-    from django.utils import timezone
-    import calendar
-    now = timezone.now()
-    month_start = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
-
-    # Simple aggregations
-    from django.db.models import Sum
-    sales_agg = ClientInvoice.objects.filter(
-        invoice_date__gte=month_start, status__in=['issued', 'partially_paid', 'paid']
-    ).aggregate(total=Sum('total_amount_due'))
-    total_sales_this_month = sales_agg.get('total') or 0
-
-    expenses_agg = Expense.objects.filter(
-        expense_date__gte=month_start, status='validated'
-    ).aggregate(total=Sum('amount'))
-    total_expenses_this_month = expenses_agg.get('total') or 0
-
-    # Audit activity feed (last 48h) for administrators
-    audit_feed = []
-    if request.user.profile.is_administrator():
-        from django.utils import timezone
-        from datetime import timedelta
-        cutoff = timezone.now() - timedelta(hours=48)
-        audit_feed = AuditLog.objects.filter(timestamp__gte=cutoff).order_by('-timestamp')[:50]
-
-    context = {
-        'low_raw_materials': low_raw,
-        'low_finished_products': low_finished,
-        'production_orders_in_progress': prod_in_progress,
-        'pending_supplier_delivery_notes': pending_supplier_dn,
-        'outstanding_invoices': outstanding_invoices,
-        'total_sales_this_month': total_sales_this_month,
-        'total_expenses_this_month': total_expenses_this_month,
-        'audit_feed': audit_feed,
-    }
-    return render(request, 'core/dashboard.html', context)
-
-
-@login_required
-def company_information_edit(request):
-    if not request.user.profile.is_administrator():
-        messages.error(request, 'You do not have permission to access this page.')
-        return redirect('dashboard')
-    company = CompanyInformation.load()
-    if request.method == 'POST':
-        form = CompanyInformationForm(request.POST, request.FILES, instance=company)
-        if form.is_valid():
-            form.save()
-            messages.success(request, 'Company information updated successfully.')
-            return redirect('company_information')
-    else:
-        form = CompanyInformationForm(instance=company)
-    return render(request, 'core/company_information.html', {'form': form})
-
-
-@login_required
-def system_settings(request):
-    if not request.user.profile.is_administrator():
-        messages.error(request, 'You do not have permission to access this page.')
-        return redirect('dashboard')
-    settings_obj = Settings.load()
-    if request.method == 'POST':
-        form = SettingsForm(request.POST, instance=settings_obj)
-        if form.is_valid():
-            form.save()
-            messages.success(request, 'Settings updated successfully.')
-            return redirect('system_settings')
-    else:
-        form = SettingsForm(instance=settings_obj)
-    return render(request, 'core/settings.html', {'form': form})
-
-
-@login_required
-def user_list(request):
-    if not request.user.profile.is_administrator():
-        messages.error(request, 'Permission denied.')
-        return redirect('dashboard')
-    users = User.objects.select_related('profile').all()
-    return render(request, 'core/user_list.html', {'users': users})
-
-
-@login_required
-def user_create(request):
-    if not request.user.profile.is_administrator():
-        messages.error(request, 'Permission denied.')
-        return redirect('dashboard')
-    if request.method == 'POST':
-        form = UserCreateForm(request.POST)
-        if form.is_valid():
-            form.save()
-            messages.success(request, 'User created successfully.')
-            return redirect('user_list')
-    else:
-        form = UserCreateForm()
-    return render(request, 'core/user_form.html', {'form': form})
-
-
-@login_required
-def user_edit(request, user_id):
-    if not request.user.profile.is_administrator():
-        messages.error(request, 'Permission denied.')
-        return redirect('dashboard')
-    user_obj = get_object_or_404(User, pk=user_id)
-    profile = user_obj.profile
-    if request.method == 'POST':
-        form = ProfileForm(request.POST, instance=profile)
-        if form.is_valid():
-            form.save()
-            messages.success(request, 'User profile updated.')
-            return redirect('user_list')
-    else:
-        form = ProfileForm(instance=profile)
-    return render(request, 'core/user_form.html', {'form': form, 'edit_user': user_obj})
-
-
-@login_required
-def audit_dashboard(request):
-    """Administrator Audit & Oversight Dashboard."""
-    if not request.user.profile.is_administrator():
-        messages.error(request, 'Permission denied.')
-        return redirect('dashboard')
-
-    from django.utils import timezone
-    from datetime import timedelta
-    cutoff = timezone.now() - timedelta(hours=48)
-    recent_activity = AuditLog.objects.filter(timestamp__gte=cutoff).order_by('-timestamp')
-
-    today = timezone.now().date()
-    month_start = today.replace(day=1)
-
-    sensitive_summary = {
-        'stock_adjustments_submitted': AuditLog.objects.filter(
-            event_type='stock_adjustment_created', timestamp__date=today
-        ).count(),
-        'unproven_validations': AuditLog.objects.filter(
-            event_type__in=['validated_without_proof', 'unproven_validation'],
-            timestamp__date__gte=month_start
-        ).count(),
-        'admin_overrides': AuditLog.objects.filter(
-            event_type='admin_override', timestamp__date__gte=month_start
-        ).count(),
-        'cancelled_documents': AuditLog.objects.filter(
-            event_type='cancelled', timestamp__date__gte=month_start
-        ).count(),
-    }
-
+    from inventory.utils import low_stock_raw_materials, low_stock_finished_products
     from inventory.models import StockAdjustment
+    from production.models import ProductionOrder
+    from suppliers.models import SupplierDeliveryNote, SupplierInvoice
+    from sales.models import ClientDeliveryNote, ClientInvoice
     from expenses.models import Expense
-    pending_adjustments = StockAdjustment.objects.filter(status='draft')
-    pending_expenses = Expense.objects.filter(status='draft')
 
-    context = {
-        'recent_activity': recent_activity,
-        'sensitive_summary': sensitive_summary,
-        'pending_adjustments': pending_adjustments,
-        'pending_expenses': pending_expenses,
-    }
-    return render(request, 'core/audit_dashboard.html', context)
+    ctx = {}
+
+    # Low-stock alerts (everyone)
+    settings = Settings.load()
+    if settings.low_stock_alert_enabled:
+        ctx["low_raw_materials"] = low_stock_raw_materials()[:5]
+        ctx["low_finished_products"] = low_stock_finished_products()[:5]
+
+    role = getattr(getattr(request.user, "profile", None), "role", None)
+
+    if user_has_role(request.user, "administrator", "manager"):
+        ctx["pending_adjustments"] = StockAdjustment.objects.filter(
+            status="draft"
+        ).count()
+        ctx["pending_expenses"] = Expense.objects.filter(status="draft").count()
+        ctx["open_supplier_invoices"] = SupplierInvoice.objects.filter(
+            status__in=["issued", "partially_paid"]
+        ).count()
+        ctx["open_client_invoices"] = ClientInvoice.objects.filter(
+            status__in=["issued", "partially_paid"]
+        ).count()
+        ctx["active_production_orders"] = ProductionOrder.objects.filter(
+            status__in=["confirmed", "in_progress"]
+        ).count()
+
+    if user_has_role(request.user, "storekeeper", "administrator", "manager"):
+        ctx["draft_supplier_notes"] = SupplierDeliveryNote.objects.filter(
+            status="draft"
+        ).count()
+        ctx["pending_adjustments"] = ctx.get(
+            "pending_adjustments",
+            StockAdjustment.objects.filter(status="draft").count(),
+        )
+
+    if user_has_role(request.user, "production_manager", "administrator", "manager"):
+        ctx["active_orders"] = ProductionOrder.objects.filter(
+            status__in=["confirmed", "in_progress"]
+        ).order_by("-created_at")[:5]
+
+    if user_has_role(request.user, "sales_staff", "administrator", "manager"):
+        ctx["draft_delivery_notes"] = ClientDeliveryNote.objects.filter(
+            status="draft"
+        ).count()
+
+    if user_has_role(request.user, "accountant", "administrator", "manager"):
+        ctx["unpaid_invoices"] = (
+            ClientInvoice.objects.filter(
+                status__in=["issued", "partially_paid"]
+            ).aggregate(total=Sum("balance_due"))["total"]
+            or 0
+        )
+        ctx["pending_expenses"] = ctx.get(
+            "pending_expenses",
+            Expense.objects.filter(status="draft").count(),
+        )
+
+    return render(request, "core/dashboard.html", ctx)
+
+
+# ── Company Information ───────────────────────────────────────────────────────
 
 
 @login_required
-def low_stock_api(request):
-    """JSON endpoint for low stock alerts (minimal AJAX as required)."""
-    low_raw = list(RawMaterial.objects.filter(
-        current_stock__lte=models.F('minimum_stock_level')
-    ).values('material_code', 'material_name', 'current_stock', 'minimum_stock_level'))
-    low_fp = list(FinishedProduct.objects.filter(
-        current_stock__lte=models.F('minimum_stock_level')
-    ).values('product_code', 'product_name', 'current_stock', 'minimum_stock_level'))
-    return JsonResponse({'raw_materials': low_raw, 'finished_products': low_fp})
+@require_role("administrator")
+def company_info_edit(request):
+    instance = CompanyInformation.load()
+    form = CompanyInformationForm(
+        request.POST or None, request.FILES or None, instance=instance
+    )
+    if form.is_valid():
+        form.save()
+        log(
+            request,
+            "edited",
+            "core",
+            "CompanyInformation",
+            "Company information updated.",
+        )
+        messages.success(request, "Company information saved.")
+        return redirect("core:company_info")
+    return render(request, "core/company_info_form.html", {"form": form})
+
+
+# ── System Settings ───────────────────────────────────────────────────────────
+
+
+@login_required
+@require_role("administrator")
+def settings_edit(request):
+    instance = Settings.load()
+    form = SettingsForm(request.POST or None, instance=instance)
+    if form.is_valid():
+        form.save()
+        log(request, "edited", "core", "Settings", "System settings updated.")
+        messages.success(request, "Settings saved.")
+        return redirect("core:settings")
+    return render(
+        request, "core/settings_form.html", {"form": form, "instance": instance}
+    )
+
+
+# ── User Management ───────────────────────────────────────────────────────────
+
+
+@login_required
+@require_role("administrator")
+def user_list(request):
+    users = User.objects.select_related("profile").order_by("username")
+    return render(request, "core/user_list.html", {"users": users})
+
+
+@login_required
+@require_role("administrator")
+def user_create(request):
+    form = UserCreateForm(request.POST or None)
+    if form.is_valid():
+        user = form.save()
+        log(
+            request,
+            "created",
+            "core",
+            user.username,
+            f"User '{user.username}' created with role '{user.profile.role}'.",
+        )
+        messages.success(request, f"User '{user.username}' created.")
+        return redirect("core:user_list")
+    return render(
+        request, "core/user_form.html", {"form": form, "title": "Create User"}
+    )
+
+
+@login_required
+@require_role("administrator")
+def user_edit(request, pk):
+    target_user = get_object_or_404(User, pk=pk)
+    profile = target_user.profile
+    old_role = profile.role
+    form = ProfileForm(request.POST or None, instance=profile)
+    if form.is_valid():
+        form.save()
+        new_role = form.cleaned_data["role"]
+        if old_role != new_role:
+            log_role_changed(request, target_user.username, old_role, new_role)
+        messages.success(request, "User profile updated.")
+        return redirect("core:user_list")
+    return render(
+        request,
+        "core/user_form.html",
+        {
+            "form": form,
+            "title": f"Edit User: {target_user.username}",
+            "target_user": target_user,
+        },
+    )
+
+
+@login_required
+@require_role("administrator")
+def user_delete(request, pk):
+    target_user = get_object_or_404(User, pk=pk)
+    if target_user == request.user:
+        messages.error(request, "You cannot delete your own account.")
+        return redirect("core:user_list")
+    if request.method == "POST":
+        username = target_user.username
+        target_user.delete()
+        log(request, "cancelled", "core", username, f"User '{username}' deleted.")
+        messages.success(request, f"User '{username}' deleted.")
+        return redirect("core:user_list")
+    return render(
+        request, "core/user_confirm_delete.html", {"target_user": target_user}
+    )
+
+
+@login_required
+@require_role("administrator")
+def user_toggle_active(request, pk):
+    """Activate or deactivate a Django user account."""
+    target_user = get_object_or_404(User, pk=pk)
+    if target_user == request.user:
+        messages.error(request, "You cannot deactivate your own account.")
+        return redirect("core:user_list")
+    if request.method == "POST":
+        target_user.is_active = not target_user.is_active
+        target_user.save(update_fields=["is_active"])
+        action = "activated" if target_user.is_active else "deactivated"
+        log(
+            request,
+            "role_changed",
+            "core",
+            target_user.username,
+            f"User account {action}.",
+        )
+        messages.success(request, f"User '{target_user.username}' {action}.")
+    return redirect("core:user_list")

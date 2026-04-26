@@ -1,477 +1,781 @@
 """
-Suppliers views — function-based only.
+suppliers/views.py
+
+Supplier CRUD.
+SupplierDeliveryNote: create/edit (draft) → validate → cancel.
+SupplierInvoice: create → issue → cancel.
+SupplierPayment (Mode 1): create → apply → cancel.
+SupplierAccountPayment (Mode 2 FIFO): create → preview → apply → cancel.
+DocumentAttachment: upload / delete proof docs.
+
+Rules:
+  Rule 5  — active supplier only (form)
+  Rule 23 — high-value delivery requires proof doc (view enforces on validate)
+  Rule 28 — FIFO settlement ≤ outstanding debt (form)
+  Rule 29 — FIFO oldest-first allocation (utils)
 """
 
-from django.shortcuts import render, redirect, get_object_or_404
-from django.contrib.auth.decorators import login_required
-from django.contrib import messages
-from django.http import JsonResponse
-from django.db import transaction
-from django.db.models import Sum
-from django.utils import timezone
 from decimal import Decimal
-from .models import (
-    Supplier, SupplierDeliveryNote, SupplierDeliveryNoteLine,
-    SupplierInvoice, SupplierPayment, SupplierAccountPayment,
-    SupplierAccountPaymentAllocation, PurchaseReceipt,
-)
+
+from django.contrib import messages
+from django.contrib.auth.decorators import login_required
+from django.core.paginator import Paginator
+from django.db import transaction
+from django.shortcuts import get_object_or_404, redirect, render
+from django.utils import timezone
+
+import audit_logs.utils as alog
+from core.models import DocumentAttachment, Settings
+from core.utils import require_role
+from inventory.utils import record_stock_movement
 from .forms import (
-    SupplierForm, SupplierDeliveryNoteForm, SupplierDeliveryNoteLineForm,
-    SupplierInvoiceForm, SupplierPaymentForm, SupplierAccountPaymentForm,
+    SupplierAccountPaymentForm,
+    SupplierDeliveryNoteForm,
+    SupplierDeliveryNoteLineFormSet,
+    SupplierForm,
+    SupplierInvoiceForm,
+    SupplierPaymentForm,
 )
-from inventory.models import RawMaterial
-from core.models import Settings, DocumentAttachment
-from audit_logs.models import AuditLog
-from core.utils import get_client_ip
+from .models import (
+    PurchaseReceipt,
+    Supplier,
+    SupplierAccountPayment,
+    SupplierDeliveryNote,
+    SupplierInvoice,
+    SupplierPayment,
+)
+from .utils import (
+    apply_fifo_allocation,
+    compute_fifo_allocation,
+    supplier_outstanding_invoices,
+)
 
 
-# ─── Supplier CRUD ───
+# ── Suppliers ─────────────────────────────────────────────────────────────────
+
 
 @login_required
+@require_role("administrator", "storekeeper", "accountant", "manager")
 def supplier_list(request):
-    suppliers = Supplier.objects.all()
-    return render(request, 'suppliers/supplier_list.html', {'suppliers': suppliers})
+    qs = Supplier.objects.all()
+    q = request.GET.get("q", "").strip()
+    status = request.GET.get("status", "")
+    if q:
+        qs = qs.filter(name__icontains=q) | qs.filter(code__icontains=q)
+    if status in ("active", "inactive"):
+        qs = qs.filter(status=status)
+    paginator = Paginator(qs.order_by("name"), 25)
+    return render(
+        request,
+        "suppliers/supplier_list.html",
+        {
+            "page_obj": paginator.get_page(request.GET.get("page")),
+            "filters": {"q": q, "status": status},
+        },
+    )
 
 
 @login_required
-def supplier_create(request):
-    if request.method == 'POST':
-        form = SupplierForm(request.POST)
-        if form.is_valid():
-            form.save()
-            messages.success(request, 'Supplier created successfully.')
-            return redirect('supplier_list')
-    else:
-        form = SupplierForm()
-    return render(request, 'suppliers/supplier_form.html', {'form': form})
-
-
-@login_required
-def supplier_edit(request, pk):
-    supplier = get_object_or_404(Supplier, pk=pk)
-    if request.method == 'POST':
-        form = SupplierForm(request.POST, instance=supplier)
-        if form.is_valid():
-            form.save()
-            messages.success(request, 'Supplier updated successfully.')
-            return redirect('supplier_list')
-    else:
-        form = SupplierForm(instance=supplier)
-    return render(request, 'suppliers/supplier_form.html', {'form': form, 'supplier': supplier})
-
-
-@login_required
+@require_role("administrator", "storekeeper", "accountant", "manager")
 def supplier_detail(request, pk):
     supplier = get_object_or_404(Supplier, pk=pk)
-    outstanding_invoices = supplier.invoices.filter(status__in=['issued', 'partially_paid']).order_by('invoice_date')
-    return render(request, 'suppliers/supplier_detail.html', {
-        'supplier': supplier,
-        'outstanding_invoices': outstanding_invoices,
-    })
-
-
-# ─── Supplier Delivery Notes ───
-
-@login_required
-def supplier_delivery_note_list(request):
-    notes = SupplierDeliveryNote.objects.select_related('supplier').all()
-    return render(request, 'suppliers/delivery_note_list.html', {'notes': notes})
-
-
-@login_required
-def supplier_delivery_note_create(request):
-    if request.method == 'POST':
-        form = SupplierDeliveryNoteForm(request.POST)
-        if form.is_valid():
-            note = form.save(commit=False)
-            note.status = 'draft'
-            note.save()
-            messages.success(request, 'Delivery note created. Add line items.')
-            return redirect('supplier_delivery_note_edit', pk=note.pk)
-    else:
-        form = SupplierDeliveryNoteForm()
-    return render(request, 'suppliers/delivery_note_form.html', {'form': form})
-
-
-@login_required
-def supplier_delivery_note_edit(request, pk):
-    note = get_object_or_404(SupplierDeliveryNote, pk=pk)
-    if note.status != 'draft':
-        messages.error(request, 'Only draft delivery notes can be edited.')
-        return redirect('supplier_delivery_note_detail', pk=pk)
-    if request.method == 'POST':
-        form = SupplierDeliveryNoteForm(request.POST, instance=note)
-        if form.is_valid():
-            form.save()
-            messages.success(request, 'Delivery note updated.')
-            return redirect('supplier_delivery_note_detail', pk=pk)
-    else:
-        form = SupplierDeliveryNoteForm(instance=note)
-    lines = note.lines.select_related('raw_material').all()
-    return render(request, 'suppliers/delivery_note_form.html', {
-        'form': form, 'note': note, 'lines': lines,
-    })
-
-
-@login_required
-def supplier_delivery_note_add_line(request, pk):
-    note = get_object_or_404(SupplierDeliveryNote, pk=pk)
-    if note.status != 'draft':
-        messages.error(request, 'Cannot add lines to a non-draft note.')
-        return redirect('supplier_delivery_note_detail', pk=pk)
-    if request.method == 'POST':
-        form = SupplierDeliveryNoteLineForm(request.POST)
-        if form.is_valid():
-            line = form.save(commit=False)
-            line.delivery_note = note
-            line.save()
-            note.recalculate_total()
-            messages.success(request, 'Line item added.')
-            return redirect('supplier_delivery_note_edit', pk=pk)
-    else:
-        form = SupplierDeliveryNoteLineForm()
-    return render(request, 'suppliers/delivery_note_line_form.html', {'form': form, 'note': note})
-
-
-@login_required
-def supplier_delivery_note_validate(request, pk):
-    note = get_object_or_404(SupplierDeliveryNote, pk=pk)
-    if request.method != 'POST':
-        return redirect('supplier_delivery_note_detail', pk=pk)
-    if note.status != 'draft':
-        messages.error(request, 'Only draft notes can be validated.')
-        return redirect('supplier_delivery_note_detail', pk=pk)
-    if note.lines.count() == 0:
-        messages.error(request, 'Cannot validate a delivery note with no line items.')
-        return redirect('supplier_delivery_note_detail', pk=pk)
-
-    settings = Settings.load()
-    attachments = DocumentAttachment.objects.filter(
-        content_type__model='supplierdeliverynote', object_id=note.pk
+    notes = supplier.delivery_notes.order_by("-delivery_date")[:10]
+    invoices = supplier.invoices.order_by("-invoice_date")[:10]
+    outstanding = supplier.total_outstanding_debt()
+    return render(
+        request,
+        "suppliers/supplier_detail.html",
+        {
+            "supplier": supplier,
+            "notes": notes,
+            "invoices": invoices,
+            "outstanding": outstanding,
+        },
     )
 
-    if note.total_value > settings.high_value_delivery_threshold and attachments.count() == 0:
-        messages.error(request, 'High-value delivery note requires a proof document before validation.')
-        return redirect('supplier_delivery_note_detail', pk=pk)
 
-    if attachments.count() == 0:
-        AuditLog.log_event(
-            user=request.user, event_type='validated_without_proof', module='suppliers',
-            record_reference=note.note_number,
-            action_taken=f'Supplier delivery note {note.note_number} validated without proof document',
-            ip_address=get_client_ip(request), proof_document='No',
+@login_required
+@require_role("administrator", "storekeeper")
+def supplier_create(request):
+    form = SupplierForm(request.POST or None)
+    if form.is_valid():
+        sup = form.save()
+        alog.log(
+            request, "created", "suppliers", sup.code, f"Supplier '{sup.name}' created."
         )
+        messages.success(request, f"Supplier '{sup.name}' created.")
+        return redirect("suppliers:supplier_detail", pk=sup.pk)
+    return render(
+        request, "suppliers/supplier_form.html", {"form": form, "title": "Add Supplier"}
+    )
 
-    with transaction.atomic():
-        note.status = 'validated'
+
+@login_required
+@require_role("administrator", "storekeeper")
+def supplier_edit(request, pk):
+    sup = get_object_or_404(Supplier, pk=pk)
+    form = SupplierForm(request.POST or None, instance=sup)
+    if form.is_valid():
+        form.save()
+        alog.log(
+            request, "edited", "suppliers", sup.code, f"Supplier '{sup.name}' updated."
+        )
+        messages.success(request, "Supplier updated.")
+        return redirect("suppliers:supplier_detail", pk=sup.pk)
+    return render(
+        request,
+        "suppliers/supplier_form.html",
+        {
+            "form": form,
+            "title": f"Edit {sup.name}",
+            "supplier": sup,
+        },
+    )
+
+
+@login_required
+@require_role("administrator")
+def supplier_toggle_status(request, pk):
+    sup = get_object_or_404(Supplier, pk=pk)
+    if request.method == "POST":
+        sup.status = "inactive" if sup.status == "active" else "active"
+        sup.save(update_fields=["status"])
+        alog.log(
+            request, "edited", "suppliers", sup.code, f"Supplier status → {sup.status}."
+        )
+        messages.success(request, f"Supplier set to {sup.status}.")
+    return redirect("suppliers:supplier_detail", pk=pk)
+
+
+# ── Supplier Delivery Notes ───────────────────────────────────────────────────
+
+
+@login_required
+@require_role("administrator", "storekeeper", "manager")
+def delivery_note_list(request):
+    qs = SupplierDeliveryNote.objects.select_related("supplier")
+    status = request.GET.get("status", "")
+    supplier_id = request.GET.get("supplier", "")
+    if status:
+        qs = qs.filter(status=status)
+    if supplier_id:
+        qs = qs.filter(supplier_id=supplier_id)
+    paginator = Paginator(qs.order_by("-delivery_date"), 25)
+    return render(
+        request,
+        "suppliers/delivery_note_list.html",
+        {
+            "page_obj": paginator.get_page(request.GET.get("page")),
+            "filters": {"status": status, "supplier": supplier_id},
+            "suppliers": Supplier.objects.filter(status="active").order_by("name"),
+            "STATUS_CHOICES": SupplierDeliveryNote.STATUS_CHOICES,
+        },
+    )
+
+
+@login_required
+@require_role("administrator", "storekeeper", "manager")
+def delivery_note_detail(request, pk):
+    note = get_object_or_404(
+        SupplierDeliveryNote.objects.select_related(
+            "supplier", "created_by", "validated_by", "cancelled_by"
+        ).prefetch_related("lines__raw_material"),
+        pk=pk,
+    )
+    attachments = (
+        DocumentAttachment.objects.get_for_object(note)
+        if hasattr(DocumentAttachment.objects, "get_for_object")
+        else _get_attachments(note)
+    )
+    return render(
+        request,
+        "suppliers/delivery_note_detail.html",
+        {
+            "note": note,
+            "attachments": attachments,
+        },
+    )
+
+
+@login_required
+@require_role("administrator", "storekeeper")
+def delivery_note_create(request):
+    form = SupplierDeliveryNoteForm(request.POST or None, request.FILES or None)
+    formset = SupplierDeliveryNoteLineFormSet(request.POST or None, prefix="lines")
+    if form.is_valid() and formset.is_valid():
+        with transaction.atomic():
+            from core.utils import next_document_number
+
+            note = form.save(commit=False)
+            note.created_by = request.user
+            note.note_number = next_document_number(
+                "SDN", timezone.now().year, SupplierDeliveryNote, field="note_number"
+            )
+            note.save()
+            formset.instance = note
+            formset.save()
+            note.recalculate_total()
+
+            # Handle proof document upload (virtual form field → DocumentAttachment)
+            proof_file = form.cleaned_data.get("proof_document")
+            if proof_file:
+                _attach_proof(note, proof_file, request.user)
+                alog.log_attachment_uploaded(
+                    request, "suppliers", note.note_number, proof_file.name
+                )
+
+        alog.log(
+            request,
+            "created",
+            "suppliers",
+            note.note_number,
+            f"Supplier delivery note {note.note_number} created for {note.supplier.name}.",
+        )
+        messages.success(request, f"Delivery note {note.note_number} created.")
+        return redirect("suppliers:delivery_note_detail", pk=note.pk)
+    return render(
+        request,
+        "suppliers/delivery_note_form.html",
+        {
+            "form": form,
+            "formset": formset,
+            "title": "New Supplier Delivery Note",
+        },
+    )
+
+
+@login_required
+@require_role("administrator", "storekeeper")
+def delivery_note_edit(request, pk):
+    note = get_object_or_404(SupplierDeliveryNote, pk=pk, status="draft")
+    form = SupplierDeliveryNoteForm(
+        request.POST or None, request.FILES or None, instance=note
+    )
+    formset = SupplierDeliveryNoteLineFormSet(
+        request.POST or None, instance=note, prefix="lines"
+    )
+    if form.is_valid() and formset.is_valid():
+        with transaction.atomic():
+            form.save()
+            formset.save()
+            note.recalculate_total()
+            proof_file = form.cleaned_data.get("proof_document")
+            if proof_file:
+                _attach_proof(note, proof_file, request.user)
+                alog.log_attachment_uploaded(
+                    request, "suppliers", note.note_number, proof_file.name
+                )
+        alog.log(
+            request, "edited", "suppliers", note.note_number, "Delivery note updated."
+        )
+        messages.success(request, "Delivery note updated.")
+        return redirect("suppliers:delivery_note_detail", pk=note.pk)
+    return render(
+        request,
+        "suppliers/delivery_note_form.html",
+        {
+            "form": form,
+            "formset": formset,
+            "title": f"Edit {note.note_number}",
+            "note": note,
+        },
+    )
+
+
+@login_required
+@require_role("administrator", "storekeeper")
+def delivery_note_validate(request, pk):
+    """
+    Draft → Validated.
+    Rule 23: high-value notes require a proof document attachment.
+    Signal handles stock update.
+    """
+    note = get_object_or_404(SupplierDeliveryNote, pk=pk, status="draft")
+    if request.method == "POST":
+        settings = Settings.load()
+        # Rule 23 — block validation without proof if above threshold
+        if note.total_value > settings.high_value_delivery_threshold:
+            has_proof = _get_attachments(note).exists()
+            if not has_proof:
+                messages.error(
+                    request,
+                    f"This delivery note exceeds the high-value threshold "
+                    f"({settings.high_value_delivery_threshold} {settings.operating_currency}). "
+                    "A proof document must be attached before validation.",
+                )
+                return redirect("suppliers:delivery_note_detail", pk=pk)
+
+        note.status = "validated"
         note.validated_by = request.user
         note.validated_at = timezone.now()
-        note.save()
-
-        for line in note.lines.select_related('raw_material'):
-            material = line.raw_material
-            material.current_stock += line.quantity_received
-            material.save(update_fields=['current_stock'])
-
-    AuditLog.log_event(
-        user=request.user, event_type='validated', module='suppliers',
-        record_reference=note.note_number,
-        action_taken=f'Supplier delivery note {note.note_number} validated by {request.user.username}',
-        ip_address=get_client_ip(request),
-    )
-    messages.success(request, 'Delivery note validated and stock updated.')
-    return redirect('supplier_delivery_note_detail', pk=pk)
+        note.save(update_fields=["status", "validated_by", "validated_at"])
+        # Stock update is handled by the post_save signal in suppliers/signals.py
+        alog.log_validated(
+            request,
+            "suppliers",
+            note.note_number,
+            f"Delivery note {note.note_number} validated. Stock updated.",
+            proof="yes" if _get_attachments(note).exists() else "no",
+        )
+        messages.success(
+            request, f"Delivery note {note.note_number} validated. Stock updated."
+        )
+    return redirect("suppliers:delivery_note_detail", pk=pk)
 
 
 @login_required
-def supplier_delivery_note_cancel(request, pk):
+@require_role("administrator")
+def delivery_note_cancel(request, pk):
     note = get_object_or_404(SupplierDeliveryNote, pk=pk)
-    if request.method != 'POST':
-        return redirect('supplier_delivery_note_detail', pk=pk)
-    if not request.user.profile.is_administrator():
-        messages.error(request, 'Only Administrators can cancel validated delivery notes.')
-        return redirect('supplier_delivery_note_detail', pk=pk)
-    if note.status != 'validated':
-        messages.error(request, 'Only validated notes can be cancelled.')
-        return redirect('supplier_delivery_note_detail', pk=pk)
-
-    with transaction.atomic():
-        for line in note.lines.select_related('raw_material'):
-            material = line.raw_material
-            material.current_stock -= line.quantity_received
-            material.save(update_fields=['current_stock'])
-        note.status = 'cancelled'
+    if note.status == "cancelled":
+        messages.error(request, "Already cancelled.")
+        return redirect("suppliers:delivery_note_detail", pk=pk)
+    if request.method == "POST":
+        prev = note.status
+        note.status = "cancelled"
         note.cancelled_by = request.user
         note.cancelled_at = timezone.now()
-        note.save()
+        note.save(update_fields=["status", "cancelled_by", "cancelled_at"])
+        # Stock reversal handled by signal (validated → cancelled)
+        alog.log_cancelled(request, "suppliers", note.note_number, prev)
+        messages.warning(request, f"Delivery note {note.note_number} cancelled.")
+    return redirect("suppliers:delivery_note_detail", pk=pk)
 
-    AuditLog.log_event(
-        user=request.user, event_type='cancelled', module='suppliers',
-        record_reference=note.note_number,
-        action_taken=f'Supplier delivery note {note.note_number} cancelled by Administrator',
-        ip_address=get_client_ip(request),
+
+# ── Supplier Invoices ─────────────────────────────────────────────────────────
+
+
+@login_required
+@require_role("administrator", "accountant", "manager")
+def invoice_list(request):
+    qs = SupplierInvoice.objects.select_related("supplier")
+    status = request.GET.get("status", "")
+    supplier_id = request.GET.get("supplier", "")
+    if status:
+        qs = qs.filter(status=status)
+    if supplier_id:
+        qs = qs.filter(supplier_id=supplier_id)
+    paginator = Paginator(qs.order_by("-invoice_date"), 25)
+    return render(
+        request,
+        "suppliers/invoice_list.html",
+        {
+            "page_obj": paginator.get_page(request.GET.get("page")),
+            "filters": {"status": status, "supplier": supplier_id},
+            "suppliers": Supplier.objects.filter(status="active").order_by("name"),
+            "STATUS_CHOICES": SupplierInvoice.STATUS_CHOICES,
+        },
     )
-    messages.success(request, 'Delivery note cancelled and stock reversed.')
-    return redirect('supplier_delivery_note_list')
 
 
 @login_required
-def supplier_delivery_note_detail(request, pk):
-    note = get_object_or_404(SupplierDeliveryNote, pk=pk)
-    attachments = DocumentAttachment.objects.filter(
-        content_type__model='supplierdeliverynote', object_id=note.pk
+@require_role("administrator", "accountant", "manager")
+def invoice_detail(request, pk):
+    invoice = get_object_or_404(
+        SupplierInvoice.objects.select_related(
+            "supplier", "created_by"
+        ).prefetch_related(
+            "delivery_notes", "payments", "fifo_allocations__account_payment"
+        ),
+        pk=pk,
     )
-    return render(request, 'suppliers/delivery_note_detail.html', {
-        'note': note, 'attachments': attachments,
-    })
+    receipts = PurchaseReceipt.objects.filter(
+        supplier_payment__invoice=invoice
+    ) | PurchaseReceipt.objects.filter(account_payment__allocations__invoice=invoice)
+    return render(
+        request,
+        "suppliers/invoice_detail.html",
+        {
+            "invoice": invoice,
+            "receipts": receipts.distinct(),
+        },
+    )
 
 
 @login_required
-def supplier_delivery_note_attach(request, pk):
-    note = get_object_or_404(SupplierDeliveryNote, pk=pk)
-    if request.method == 'POST':
-        file = request.FILES.get('file')
-        if file:
-            from django.contrib.contenttypes.models import ContentType
-            ct = ContentType.objects.get_for_model(SupplierDeliveryNote)
-            DocumentAttachment.objects.create(
-                content_type=ct, object_id=note.pk,
-                file=file, filename=file.name,
-                uploaded_by=request.user,
-            )
-            messages.success(request, 'Document attached.')
-        return redirect('supplier_delivery_note_detail', pk=pk)
-    return render(request, 'suppliers/delivery_note_attach.html', {'note': note})
-
-
-# ─── Supplier Invoices ───
-
-@login_required
-def supplier_invoice_list(request):
-    invoices = SupplierInvoice.objects.select_related('supplier').all()
-    return render(request, 'suppliers/invoice_list.html', {'invoices': invoices})
-
-
-@login_required
-def supplier_invoice_create(request):
-    if request.method == 'POST':
-        form = SupplierInvoiceForm(request.POST)
-        if form.is_valid():
+@require_role("administrator", "accountant")
+def invoice_create(request):
+    form = SupplierInvoiceForm(request.POST or None)
+    if form.is_valid():
+        with transaction.atomic():
             invoice = form.save(commit=False)
             invoice.created_by = request.user
             invoice.balance_due = invoice.total_amount
             invoice.save()
             form.save_m2m()
-            messages.success(request, 'Supplier invoice created.')
-            return redirect('supplier_invoice_list')
-    else:
-        form = SupplierInvoiceForm()
-    return render(request, 'suppliers/invoice_form.html', {'form': form})
+        alog.log(
+            request,
+            "created",
+            "suppliers",
+            invoice.invoice_number,
+            f"Supplier invoice {invoice.invoice_number} created.",
+        )
+        messages.success(request, f"Invoice {invoice.invoice_number} created.")
+        return redirect("suppliers:invoice_detail", pk=invoice.pk)
+    return render(
+        request,
+        "suppliers/invoice_form.html",
+        {"form": form, "title": "New Supplier Invoice"},
+    )
 
 
 @login_required
-def supplier_invoice_detail(request, pk):
+@require_role("administrator", "accountant")
+def invoice_issue(request, pk):
+    """Draft → Issued."""
+    invoice = get_object_or_404(SupplierInvoice, pk=pk, status="draft")
+    if request.method == "POST":
+        invoice.status = "issued"
+        invoice.save(update_fields=["status"])
+        alog.log(
+            request,
+            "issued",
+            "suppliers",
+            invoice.invoice_number,
+            f"Supplier invoice {invoice.invoice_number} issued.",
+        )
+        messages.success(request, f"Invoice {invoice.invoice_number} issued.")
+    return redirect("suppliers:invoice_detail", pk=pk)
+
+
+@login_required
+@require_role("administrator")
+def invoice_cancel(request, pk):
     invoice = get_object_or_404(SupplierInvoice, pk=pk)
-    payments = invoice.payments.filter(status='applied')
-    allocations = invoice.fifo_allocations.filter(account_payment__status='applied')
-    return render(request, 'suppliers/invoice_detail.html', {
-        'invoice': invoice, 'payments': payments, 'allocations': allocations,
-    })
+    if invoice.status == "paid":
+        messages.error(request, "Paid invoices cannot be cancelled.")
+        return redirect("suppliers:invoice_detail", pk=pk)
+    if request.method == "POST":
+        prev = invoice.status
+        invoice.status = "cancelled"
+        invoice.save(update_fields=["status"])
+        alog.log_cancelled(request, "suppliers", invoice.invoice_number, prev)
+        messages.warning(request, "Invoice cancelled.")
+    return redirect("suppliers:invoice_detail", pk=pk)
 
 
-# ─── Per-Invoice Supplier Payments ───
-
-@login_required
-def supplier_payment_create(request, invoice_pk):
-    invoice = get_object_or_404(SupplierInvoice, pk=invoice_pk)
-    if request.method == 'POST':
-        form = SupplierPaymentForm(request.POST, request.FILES)
-        if form.is_valid():
-            payment = form.save(commit=False)
-            payment.invoice = invoice
-            payment.created_by = request.user
-            payment.status = 'applied'
-            payment.save()
-            invoice.recalculate_balance()
-            messages.success(request, 'Payment recorded successfully.')
-            return redirect('supplier_invoice_detail', pk=invoice.pk)
-    else:
-        form = SupplierPaymentForm()
-    return render(request, 'suppliers/payment_form.html', {'form': form, 'invoice': invoice})
-
-
-# ─── FIFO Supplier Account Settlement ───
-
-@login_required
-def supplier_settlement_create(request, supplier_pk):
-    supplier = get_object_or_404(Supplier, pk=supplier_pk)
-    outstanding = supplier.invoices.filter(status__in=['issued', 'partially_paid']).order_by('invoice_date', 'invoice_number')
-    total_debt = sum(i.balance_due for i in outstanding)
-
-    if request.method == 'POST':
-        form = SupplierAccountPaymentForm(request.POST, request.FILES)
-        if form.is_valid():
-            payment = form.save(commit=False)
-            payment.supplier = supplier
-            payment.created_by = request.user
-            payment.status = 'applied'
-
-            if payment.total_amount > total_debt:
-                messages.error(request, 'Payment amount cannot exceed total outstanding debt.')
-                return redirect('supplier_detail', pk=supplier.pk)
-
-            if not payment.proof_document:
-                messages.error(request, 'Proof document is mandatory for supplier settlement.')
-                return redirect('supplier_detail', pk=supplier.pk)
-
-            with transaction.atomic():
-                payment.save()
-                remaining = payment.total_amount
-                touched_invoices = []
-                for inv in outstanding:
-                    if remaining <= 0:
-                        break
-                    apply_amount = min(remaining, inv.balance_due)
-                    SupplierAccountPaymentAllocation.objects.create(
-                        account_payment=payment,
-                        invoice=inv,
-                        amount_applied=apply_amount,
-                    )
-                    remaining -= apply_amount
-                    touched_invoices.append(inv)
-
-                for inv in touched_invoices:
-                    inv.recalculate_balance()
-
-            # Generate purchase receipt
-            _generate_purchase_receipt(payment)
-
-            AuditLog.log_event(
-                user=request.user, event_type='fifo_settlement_applied', module='suppliers',
-                record_reference=payment.payment_number,
-                action_taken=f'FIFO settlement {payment.payment_number} applied to {supplier.name}',
-                ip_address=get_client_ip(request),
-            )
-            messages.success(request, 'Supplier account settlement applied successfully.')
-            return redirect('supplier_detail', pk=supplier.pk)
-    else:
-        form = SupplierAccountPaymentForm()
-
-    # Build preview rows for GET (displayed in template via context)
-    preview_rows = []
-    return render(request, 'suppliers/settlement_form.html', {
-        'form': form, 'supplier': supplier,
-        'outstanding_invoices': outstanding,
-        'total_debt': total_debt,
-    })
+# ── Mode 1: Per-Invoice Payment ───────────────────────────────────────────────
 
 
 @login_required
-def supplier_settlement_preview_api(request, supplier_pk):
-    """AJAX endpoint: return JSON preview of FIFO allocation for a given amount."""
-    supplier = get_object_or_404(Supplier, pk=supplier_pk)
-    amount = request.GET.get('amount')
-    try:
-        amount = Decimal(amount)
-    except Exception:
-        return JsonResponse({'error': 'Invalid amount'}, status=400)
-
-    outstanding = supplier.invoices.filter(status__in=['issued', 'partially_paid']).order_by('invoice_date', 'invoice_number')
-    total_debt = sum(i.balance_due for i in outstanding)
-
-    rows = []
-    remaining = amount
-    for inv in outstanding:
-        if remaining <= 0:
-            break
-        apply_amount = min(remaining, inv.balance_due)
-        remaining -= apply_amount
-        rows.append({
-            'invoice_number': inv.invoice_number,
-            'invoice_date': inv.invoice_date.isoformat(),
-            'balance_due': str(inv.balance_due),
-            'amount_applied': str(apply_amount),
-            'remaining_balance': str(inv.balance_due - apply_amount),
-        })
-
-    return JsonResponse({
-        'total_debt': str(total_debt),
-        'payment_amount': str(amount),
-        'rows': rows,
-        'remaining_after': str(remaining),
-    })
-
-
-@login_required
-def supplier_settlement_cancel(request, pk):
-    payment = get_object_or_404(SupplierAccountPayment, pk=pk)
-    if request.method != 'POST':
-        return redirect('supplier_detail', pk=payment.supplier.pk)
-    if not request.user.profile.is_administrator():
-        messages.error(request, 'Only Administrators can cancel settlements.')
-        return redirect('supplier_detail', pk=payment.supplier.pk)
-    if payment.status != 'applied':
-        messages.error(request, 'Only applied settlements can be cancelled.')
-        return redirect('supplier_detail', pk=payment.supplier.pk)
-
-    with transaction.atomic():
-        for alloc in payment.allocations.all():
-            alloc.invoice.recalculate_balance()
-        payment.status = 'cancelled'
-        payment.save()
-        # Void receipt
-        if hasattr(payment, 'purchase_receipt'):
-            payment.purchase_receipt.status = 'voided'
-            payment.purchase_receipt.save()
-
-    AuditLog.log_event(
-        user=request.user, event_type='fifo_settlement_cancelled', module='suppliers',
-        record_reference=payment.payment_number,
-        action_taken=f'FIFO settlement {payment.payment_number} cancelled by Administrator',
-        ip_address=get_client_ip(request),
+@require_role("administrator", "accountant", "manager")
+def payment_list(request):
+    qs = SupplierPayment.objects.select_related("invoice__supplier", "created_by")
+    status = request.GET.get("status", "")
+    if status:
+        qs = qs.filter(status=status)
+    paginator = Paginator(qs.order_by("-payment_date"), 25)
+    return render(
+        request,
+        "suppliers/payment_list.html",
+        {
+            "page_obj": paginator.get_page(request.GET.get("page")),
+            "filters": {"status": status},
+        },
     )
-    messages.success(request, 'Settlement cancelled and invoice balances restored.')
-    return redirect('supplier_detail', pk=payment.supplier.pk)
 
-
-# ─── Purchase Receipt Views (Printable) ───
 
 @login_required
-def purchase_receipt_print(request, pk):
-    receipt = get_object_or_404(PurchaseReceipt, pk=pk)
-    company = Settings.load()
-    context = {
-        'receipt': receipt,
-        'company': company,
-    }
-    return render(request, 'suppliers/purchase_receipt_print.html', context)
-
-
-# ─── Helpers ───
-
-def _generate_purchase_receipt(payment):
-    from django.contrib.contenttypes.models import ContentType
-    ct = ContentType.objects.get_for_model(SupplierAccountPayment)
-    # Determine receipt number
-    year = timezone.now().year
-    last = PurchaseReceipt.objects.filter(receipt_number__startswith=f'PR-{year}-').order_by('receipt_number').last()
-    if last:
+@require_role("administrator", "accountant")
+def payment_create(request):
+    """
+    Pre-filter to a specific invoice if ?invoice=<pk> is passed.
+    """
+    invoice_pk = request.GET.get("invoice")
+    initial = {}
+    if invoice_pk:
         try:
-            last_num = int(last.receipt_number.split('-')[-1])
-        except ValueError:
-            last_num = 0
-    else:
-        last_num = 0
-    receipt_number = f"PR-{year}-{last_num + 1:04d}"
+            initial["invoice"] = SupplierInvoice.objects.get(pk=invoice_pk)
+        except SupplierInvoice.DoesNotExist:
+            pass
 
-    receipt = PurchaseReceipt.objects.create(
-        receipt_number=receipt_number,
-        receipt_date=payment.payment_date,
-        supplier=payment.supplier,
-        account_payment=payment,
-        total_amount_paid=payment.total_amount,
-        payment_method=payment.payment_method,
-        bank_reference=payment.bank_reference,
-        notes=payment.notes,
+    form = SupplierPaymentForm(
+        request.POST or None, request.FILES or None, initial=initial
     )
-    return receipt
+    if form.is_valid():
+        payment = form.save(commit=False)
+        payment.created_by = request.user
+        payment.save()
+        alog.log_payment(
+            request,
+            "suppliers",
+            payment.invoice.invoice_number,
+            payment.amount_paid,
+            payment.payment_method,
+        )
+        messages.success(
+            request, "Payment recorded. Apply it to update the invoice balance."
+        )
+        return redirect("suppliers:payment_detail", pk=payment.pk)
+    return render(
+        request,
+        "suppliers/payment_form.html",
+        {"form": form, "title": "Record Payment"},
+    )
+
+
+@login_required
+@require_role("administrator", "accountant", "manager")
+def payment_detail(request, pk):
+    payment = get_object_or_404(
+        SupplierPayment.objects.select_related("invoice__supplier", "created_by"), pk=pk
+    )
+    receipt = PurchaseReceipt.objects.filter(supplier_payment=payment).first()
+    return render(
+        request,
+        "suppliers/payment_detail.html",
+        {
+            "payment": payment,
+            "receipt": receipt,
+        },
+    )
+
+
+@login_required
+@require_role("administrator", "accountant")
+def payment_apply(request, pk):
+    """Draft → Applied. Signal auto-generates PurchaseReceipt."""
+    payment = get_object_or_404(SupplierPayment, pk=pk, status="draft")
+    if request.method == "POST":
+        payment.status = "applied"
+        payment.save(update_fields=["status"])
+        alog.log(
+            request,
+            "paid",
+            "suppliers",
+            payment.invoice.invoice_number,
+            f"Payment of {payment.amount_paid} applied to {payment.invoice.invoice_number}.",
+        )
+        messages.success(request, "Payment applied. Invoice balance updated.")
+    return redirect("suppliers:payment_detail", pk=pk)
+
+
+@login_required
+@require_role("administrator")
+def payment_cancel(request, pk):
+    payment = get_object_or_404(SupplierPayment, pk=pk, status="applied")
+    if request.method == "POST":
+        payment.status = "cancelled"
+        payment.save(update_fields=["status"])
+        alog.log_cancelled(request, "suppliers", f"PAYMENT-{payment.pk}", "applied")
+        messages.warning(request, "Payment cancelled. Invoice balance restored.")
+    return redirect("suppliers:payment_detail", pk=pk)
+
+
+# ── Mode 2: FIFO Settlement ───────────────────────────────────────────────────
+
+
+@login_required
+@require_role("administrator", "accountant", "manager")
+def settlement_list(request):
+    qs = SupplierAccountPayment.objects.select_related("supplier")
+    status = request.GET.get("status", "")
+    if status:
+        qs = qs.filter(status=status)
+    paginator = Paginator(qs.order_by("-payment_date"), 25)
+    return render(
+        request,
+        "suppliers/settlement_list.html",
+        {
+            "page_obj": paginator.get_page(request.GET.get("page")),
+            "filters": {"status": status},
+        },
+    )
+
+
+@login_required
+@require_role("administrator", "accountant")
+def settlement_create(request):
+    """
+    Rule 28 — form blocks amount > outstanding debt.
+    Shows FIFO preview before submission.
+    """
+    supplier_pk = request.GET.get("supplier")
+    supplier_instance = None
+    if supplier_pk:
+        try:
+            supplier_instance = Supplier.objects.get(pk=supplier_pk)
+        except Supplier.DoesNotExist:
+            pass
+
+    form = SupplierAccountPaymentForm(
+        request.POST or None,
+        request.FILES or None,
+        supplier_instance=supplier_instance,
+    )
+    preview = None
+    if form.is_valid():
+        supplier = form.cleaned_data.get("supplier") or supplier_instance
+        amount = form.cleaned_data["total_amount"]
+        preview = compute_fifo_allocation(supplier, amount)
+
+        if "confirm" in request.POST:
+            with transaction.atomic():
+                from core.utils import next_document_number
+
+                settlement = form.save(commit=False)
+                settlement.created_by = request.user
+                settlement.payment_number = next_document_number(
+                    "SAP",
+                    timezone.now().year,
+                    SupplierAccountPayment,
+                    field="payment_number",
+                )
+                settlement.save()
+                apply_fifo_allocation(settlement)
+
+            alog.log_fifo_settlement(
+                request,
+                settlement.payment_number,
+                settlement.supplier.name,
+                settlement.total_amount,
+                [line.invoice_number for line in preview.lines],
+            )
+            messages.success(
+                request,
+                f"FIFO settlement {settlement.payment_number} saved. Apply when ready.",
+            )
+            return redirect("suppliers:settlement_detail", pk=settlement.pk)
+        # First submit: show preview; require second submit with confirm flag
+    return render(
+        request,
+        "suppliers/settlement_form.html",
+        {
+            "form": form,
+            "title": "New FIFO Settlement",
+            "preview": preview,
+            "outstanding_invoices": (
+                supplier_outstanding_invoices(supplier_instance)
+                if supplier_instance
+                else []
+            ),
+        },
+    )
+
+
+@login_required
+@require_role("administrator", "accountant", "manager")
+def settlement_detail(request, pk):
+    settlement = get_object_or_404(
+        SupplierAccountPayment.objects.select_related(
+            "supplier", "created_by"
+        ).prefetch_related("allocations__invoice"),
+        pk=pk,
+    )
+    receipt = PurchaseReceipt.objects.filter(account_payment=settlement).first()
+    return render(
+        request,
+        "suppliers/settlement_detail.html",
+        {
+            "settlement": settlement,
+            "receipt": receipt,
+        },
+    )
+
+
+@login_required
+@require_role("administrator", "accountant")
+def settlement_apply(request, pk):
+    """Draft → Applied. Signal generates receipt and recalculates invoice balances."""
+    settlement = get_object_or_404(SupplierAccountPayment, pk=pk, status="draft")
+    if request.method == "POST":
+        settlement.status = "applied"
+        settlement.save(update_fields=["status"])
+        alog.log(
+            request,
+            "fifo_settlement_applied",
+            "suppliers",
+            settlement.payment_number,
+            f"FIFO settlement {settlement.payment_number} applied.",
+        )
+        messages.success(request, "Settlement applied. Invoice balances updated.")
+    return redirect("suppliers:settlement_detail", pk=pk)
+
+
+@login_required
+@require_role("administrator")
+def settlement_cancel(request, pk):
+    settlement = get_object_or_404(SupplierAccountPayment, pk=pk, status="applied")
+    if request.method == "POST":
+        settlement.status = "cancelled"
+        settlement.save(update_fields=["status"])
+        alog.log(
+            request,
+            "fifo_settlement_cancelled",
+            "suppliers",
+            settlement.payment_number,
+            f"FIFO settlement {settlement.payment_number} cancelled.",
+        )
+        messages.warning(request, "Settlement cancelled. Invoice balances restored.")
+    return redirect("suppliers:settlement_detail", pk=pk)
+
+
+# ── Proof Documents ───────────────────────────────────────────────────────────
+
+
+@login_required
+@require_role("administrator", "storekeeper", "accountant")
+def attachment_upload(request, note_pk):
+    note = get_object_or_404(SupplierDeliveryNote, pk=note_pk)
+    if request.method == "POST" and request.FILES.get("file"):
+        f = request.FILES["file"]
+        _attach_proof(
+            note, f, request.user, description=request.POST.get("description", "")
+        )
+        alog.log_attachment_uploaded(request, "suppliers", note.note_number, f.name)
+        messages.success(request, "Document attached.")
+    return redirect("suppliers:delivery_note_detail", pk=note_pk)
+
+
+@login_required
+@require_role("administrator")
+def attachment_delete(request, pk):
+    attach = get_object_or_404(DocumentAttachment, pk=pk)
+    # Capture reference before delete for audit log
+    from django.contrib.contenttypes.models import ContentType
+
+    ref = str(attach.content_object) if attach.content_object else str(attach.pk)
+    fname = attach.filename or attach.file.name
+    if request.method == "POST":
+        attach.delete()
+        alog.log_attachment_deleted(request, "suppliers", ref, fname)
+        messages.success(request, "Attachment deleted.")
+    return redirect(request.META.get("HTTP_REFERER", "suppliers:delivery_note_list"))
+
+
+# ── Purchase Receipts ─────────────────────────────────────────────────────────
+
+
+@login_required
+@require_role("administrator", "accountant", "manager")
+def receipt_detail(request, pk):
+    receipt = get_object_or_404(
+        PurchaseReceipt.objects.select_related(
+            "supplier", "supplier_payment__invoice", "account_payment"
+        ),
+        pk=pk,
+    )
+    return render(request, "suppliers/receipt_detail.html", {"receipt": receipt})
+
+
+# ── Helpers ───────────────────────────────────────────────────────────────────
+
+
+def _attach_proof(obj, file_obj, user, description="Proof document"):
+    from django.contrib.contenttypes.models import ContentType
+
+    DocumentAttachment.objects.create(
+        content_type=ContentType.objects.get_for_model(obj),
+        object_id=obj.pk,
+        file=file_obj,
+        filename=file_obj.name,
+        uploaded_by=user,
+        description=description,
+    )
+
+
+def _get_attachments(obj):
+    from django.contrib.contenttypes.models import ContentType
+
+    ct = ContentType.objects.get_for_model(obj)
+    return DocumentAttachment.objects.filter(content_type=ct, object_id=obj.pk)

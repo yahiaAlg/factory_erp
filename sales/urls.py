@@ -1,33 +1,60 @@
-"""
-Sales URL patterns.
-"""
+"""sales/urls.py"""
 
 from django.urls import path
 from . import views
 
+app_name = "sales"
+
 urlpatterns = [
     # Delivery Notes
-    path('delivery-notes/', views.client_delivery_note_list, name='client_delivery_note_list'),
-    path('delivery-notes/create/', views.client_delivery_note_create, name='client_delivery_note_create'),
-    path('delivery-notes/<int:pk>/', views.client_delivery_note_detail, name='client_delivery_note_detail'),
-    path('delivery-notes/<int:pk>/edit/', views.client_delivery_note_edit, name='client_delivery_note_edit'),
-    path('delivery-notes/<int:pk>/confirm/', views.client_delivery_note_confirm, name='client_delivery_note_confirm'),
-    path('delivery-notes/<int:pk>/dispatch/', views.client_delivery_note_dispatch, name='client_delivery_note_dispatch'),
-    path('delivery-notes/<int:pk>/deliver/', views.client_delivery_note_deliver, name='client_delivery_note_deliver'),
-    path('delivery-notes/<int:pk>/cancel/', views.client_delivery_note_cancel, name='client_delivery_note_cancel'),
-    path('delivery-notes/<int:pk>/add-line/', views.client_delivery_note_add_line, name='client_delivery_note_add_line'),
-
+    path("delivery-notes/", views.delivery_note_list, name="delivery_note_list"),
+    path(
+        "delivery-notes/create/",
+        views.delivery_note_create,
+        name="delivery_note_create",
+    ),
+    path(
+        "delivery-notes/<int:pk>/",
+        views.delivery_note_detail,
+        name="delivery_note_detail",
+    ),
+    path(
+        "delivery-notes/<int:pk>/edit/",
+        views.delivery_note_edit,
+        name="delivery_note_edit",
+    ),
+    path(
+        "delivery-notes/<int:pk>/confirm/",
+        views.delivery_note_confirm,
+        name="delivery_note_confirm",
+    ),
+    path(
+        "delivery-notes/<int:pk>/dispatch/",
+        views.delivery_note_dispatch,
+        name="delivery_note_dispatch",
+    ),
+    path(
+        "delivery-notes/<int:pk>/deliver/",
+        views.delivery_note_deliver,
+        name="delivery_note_deliver",
+    ),
+    path(
+        "delivery-notes/<int:pk>/cancel/",
+        views.delivery_note_cancel,
+        name="delivery_note_cancel",
+    ),
     # Invoices
-    path('invoices/', views.client_invoice_list, name='client_invoice_list'),
-    path('invoices/from-note/<int:note_pk>/', views.client_invoice_create_from_note, name='client_invoice_create_from_note'),
-    path('invoices/<int:pk>/', views.client_invoice_detail, name='client_invoice_detail'),
-    path('invoices/<int:pk>/issue/', views.client_invoice_issue, name='client_invoice_issue'),
-    path('invoices/<int:pk>/cancel/', views.client_invoice_cancel, name='client_invoice_cancel'),
-    path('invoices/<int:pk>/print/', views.client_invoice_print, name='client_invoice_print'),
-
+    path("invoices/", views.invoice_list, name="invoice_list"),
+    path("invoices/create/", views.invoice_create, name="invoice_create"),
+    path("invoices/<int:pk>/", views.invoice_detail, name="invoice_detail"),
+    path("invoices/<int:pk>/issue/", views.invoice_issue, name="invoice_issue"),
+    path("invoices/<int:pk>/cancel/", views.invoice_cancel, name="invoice_cancel"),
     # Payments
-    path('invoices/<int:invoice_pk>/pay/', views.client_payment_create, name='client_payment_create'),
-
+    path("payments/", views.payment_list, name="payment_list"),
+    path("payments/create/", views.payment_create, name="payment_create"),
+    path("payments/<int:pk>/", views.payment_detail, name="payment_detail"),
+    path("payments/<int:pk>/apply/", views.payment_apply, name="payment_apply"),
+    path("payments/<int:pk>/cancel/", views.payment_cancel, name="payment_cancel"),
     # Receipts
-    path('receipts/<int:pk>/print/', views.sales_receipt_print, name='sales_receipt_print'),
+    path("receipts/<int:pk>/", views.receipt_detail, name="receipt_detail"),
 ]
